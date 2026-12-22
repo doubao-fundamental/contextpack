@@ -155,7 +155,7 @@ Exit codes: `0` pack written, `1` `--fail-on-secret` found a secret
 ## Tests
 
 ```bash
-python3 -m unittest -v   # 60 tests
+python3 -m unittest -v   # 62 tests
 ```
 
 ## AI tools used
@@ -163,3 +163,7 @@ python3 -m unittest -v   # 60 tests
 Code was drafted with DeepSeek (V4.1 Flash) via the MegaSeek API over
 multiple rounds, then hardened, reviewed, and fixed by the author. All design decisions, testing, and
 verification were done by a human.
+
+## Task-success benchmark
+
+`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 84% of naive tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 13% of key symbols for head truncation at the same budget. Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.

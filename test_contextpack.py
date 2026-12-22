@@ -950,3 +950,29 @@ class TestCompareWhyCI(unittest.TestCase):
             self.assertEqual(stats["focus_coverage_pct"], 100.0)
             self.assertLessEqual(stats["pack_tokens"], 900)
             self.assertFalse(stats["over_budget"])
+
+class TestBenchmark(unittest.TestCase):
+    def test_benchmark_key_context_survives_budget(self):
+        # Real projects, declared ground truth: at a 4k budget the
+        # pack must keep every key file/symbol while saving most of
+        # the naive tokens; head truncation at the same budget must
+        # do strictly worse on symbols (that gap is the product).
+        import benchmark as bm
+        results = [bm.run_task(t) for t in bm.TASKS]
+        done = [r for r in results if "skipped" not in r]
+        self.assertGreaterEqual(len(done), 2)
+        for r in done:
+            c = r["contextpack"]
+            self.assertEqual(c["key_file_pct"], 100.0, r["name"])
+            self.assertGreaterEqual(c["key_symbol_pct"], 75.0, r["name"])
+            self.assertGreater(c["saved_pct_vs_naive"], 70.0, r["name"])
+            self.assertLessEqual(c["tokens"], r["budget"], r["name"])
+        pack_sym = sum(r["contextpack"]["key_symbol_pct"] for r in done)
+        head_sym = sum(r["head_truncation"]["key_symbol_pct"] for r in done)
+        self.assertGreater(pack_sym, head_sym)
+
+    def test_benchmark_report_is_honest_about_proxy(self):
+        import benchmark as bm
+        report = bm.format_report([bm.run_task(bm.TASKS[0])])
+        self.assertIn("not** a live LLM task-success", report)
+        self.assertIn("head truncation", report)
