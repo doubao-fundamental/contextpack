@@ -5,7 +5,10 @@ Unlike a plain repo dump, ContextPack ranks files for the task you describe
 rank up too), falls back to API outlines instead of head-truncation when a file
 does not fit, excludes .env/key files outright, redacts a wide set of secret
 shapes with an audit report, explains why every included file is in
-the pack, prints a naive-vs-pack comparison on request (--compare),
+the pack, reports its own blind spots (files imported by included
+files but left out, unresolved imports, config/test files not packed)
+inside the pack and counted against the budget, prints a
+naive-vs-pack comparison on request (--compare),
 and can fail CI on secrets or budget overrun (--fail-on-secret exit
 1, --fail-over-budget exit 3). Standard library only, fully offline.
 """
@@ -656,6 +659,331 @@ def import_boosts(files, texts, base_scores):
     return import_boost_details(files, texts, base_scores)[0]
 
 
+_JS_BUILTINS = {
+    "assert", "buffer", "child_process", "cluster", "console", "crypto",
+    "dgram", "dns", "events", "fs", "http", "https", "net", "os",
+    "path", "process", "querystring", "readline", "stream", "timers",
+    "tls", "tty", "url", "util", "vm", "worker_threads", "zlib",
+}
+_MANIFEST_NAMES = {
+    "pyproject.toml", "setup.py", "setup.cfg", "pipfile", "package.json",
+    "cargo.toml", "go.mod", "gemfile", "composer.json", "pom.xml",
+    "build.gradle", "build.gradle.kts",
+}
+_CONFIG_NAMES = _MANIFEST_NAMES | {
+    "tsconfig.json", "dockerfile", "docker-compose.yml",
+    "docker-compose.yaml", "compose.yml", "compose.yaml", "makefile",
+    ".gitlab-ci.yml", ".travis.yml", "azure-pipelines.yml", "jenkinsfile",
+    "requirements.txt", "go.work", "settings.gradle",
+}
+_TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
+
+
+def parse_imports(name: str, text: str):
+    """Detailed imports of one source file, for blind-spot detection.
+
+    Returns [{spec, top, stem, relative, maybe_name}]: the raw module
+    spec, its top-level package, the file stem it would resolve to,
+    whether it is a relative import (./x, from . import x -- pointing
+    inside the repo, so resolving to nothing means a likely missing
+    file), and maybe_name for `from .pkg import thing`, where thing
+    may be an attribute rather than a submodule. Same lexical parse
+    as imported_stems; no real module resolution is attempted."""
+    ext = Path(name).suffix.lower()
+    out = []
+    if ext == ".py":
+        for m in _PY_IMPORT_RE.finditer(text):
+            if m.group(3) is not None:  # import a.b, c as d
+                for part in m.group(3).split(","):
+                    mod = part.strip().split()[0] if part.strip() else ""
+                    if mod:
+                        out.append({"spec": mod, "top": mod.split(".")[0],
+                                    "stem": mod.split(".")[-1].lower(),
+                                    "relative": False, "maybe_name": False})
+                continue
+            raw = m.group(1)
+            relative = raw.startswith(".")
+            mod = raw.strip(".")
+            if mod:
+                out.append({"spec": raw, "top": mod.split(".")[0],
+                            "stem": mod.split(".")[-1].lower(),
+                            "relative": relative, "maybe_name": False})
+            if relative:  # from . import sibling / from .pkg import mod
+                for part in m.group(2).strip("()").split(","):
+                    word = part.strip().split()[0] if part.strip() else ""
+                    if word and word != "*":
+                        out.append({"spec": raw + word, "top": word,
+                                    "stem": word.lower(),
+                                    "relative": True,
+                                    "maybe_name": bool(mod)})
+        return out
+    if ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
+        for m in _JS_IMPORT_RE.finditer(text):
+            spec = m.group(1).rstrip("/")
+            if not spec:
+                continue
+            relative = spec.startswith(("./", "../", "/"))
+            parts = spec.split("/")
+            top = "/".join(parts[:2]) if spec.startswith("@") else parts[0]
+            base = parts[-1]
+            stem = base.rsplit(".", 1)[0] if "." in base else base
+            if stem == "index" and len(parts) > 1:
+                stem = parts[-2]
+            out.append({"spec": spec, "top": top, "stem": stem.lower(),
+                        "relative": relative, "maybe_name": False})
+        return out
+    return out
+
+
+def _all_repo_rels(root, exclude=None):
+    """Every file under root (posix rel paths), skipping the same
+    vendor/build dirs and symlinks _collect skips. Blind-spot
+    detection needs to know a referenced file exists even when it was
+    gitignored/filtered out before packing."""
+    root = Path(root)
+    excluded_path = Path(exclude).resolve() if exclude else None
+    rels = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in SKIP_DIRS and not (Path(dirpath) / d).is_symlink())
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if path.is_symlink():
+                continue
+            if excluded_path is not None and path.resolve() == excluded_path:
+                continue
+            rels.append(path.relative_to(root).as_posix())
+    return rels
+
+
+def _is_config_rel(rel: str):
+    """'config' / 'CI config' if rel is an important project file a
+    pack should not silently lack, else None."""
+    name = rel.rpartition("/")[2].lower()
+    if (rel.startswith(".github/workflows/")
+            and name.endswith((".yml", ".yaml"))) \
+            or rel == ".circleci/config.yml":
+        return "CI config"
+    if name in _CONFIG_NAMES or name.startswith("requirements-") \
+            or re.fullmatch(r".+\.config\.(js|ts|mjs|cjs)", name):
+        return "project config"
+    return None
+
+
+def _is_test_rel(rel: str) -> bool:
+    parts = rel.lower().split("/")
+    name = parts[-1]
+    return (any(p in _TEST_DIRS for p in parts[:-1])
+            or name == "conftest.py"
+            or re.fullmatch(r"test_.+\.py|.+_test\.(py|go|rb)", name)
+            or re.search(r"\.(test|spec)\.[a-z]+$", name) is not None)
+
+
+def detect_blind_spots(root, included, skipped, excluded, candidates,
+                       texts, exclude=None, diff_only=False,
+                       pre_diff_candidates=None):
+    """What this pack does NOT contain, so absence is not mistaken
+    for non-existence -- by the human, or by the model reading it.
+
+    Three kinds, all derived from the same run (no extra reads beyond
+    a directory walk; file contents come from `texts`):
+    1. referenced_excluded: a file imported by an included file but
+       not in the pack, with the importer(s) and the exclusion reason
+       where it can be determined (over budget / --exclude /
+       credential / lockfile / ...); where it cannot (gitignored vs
+       --include-filtered) that uncertainty is stated, not guessed.
+    2. unresolved imports: relative imports resolving to nothing in
+       the repo (likely missing/renamed), vs bare imports resolving
+       to nothing (likely third-party -- named in a manifest or not;
+       offline, installation cannot be verified). Stdlib/Node
+       builtins are not blind spots.
+    3. missing_config / missing_tests: config, CI, or test files
+       that exist in the repo but are not in the pack (tests grouped
+       into one item so they cannot flood the report).
+    Matching is by file stem (index/__init__ alias to their folder),
+    the same approximation as the import-graph boost: same-stem
+    files are treated as one, and a directory import is satisfied by
+    any packed file under a same-named directory."""
+    root = Path(root)
+    rel_of = lambda p: p.relative_to(root).as_posix()
+    included_rels = {rel_of(p) for p in included}
+    skipped_map = {rel_of(p): reason for p, reason in skipped}
+    excluded_map = {rel_of(p): reason for p, reason in excluded}
+    candidate_rels = {rel_of(p) for p in candidates}
+    pre_diff = {rel_of(p) for p in (pre_diff_candidates or [])}
+    all_rels = _all_repo_rels(root, exclude=exclude)
+    by_stem, dirs_by_name = {}, {}
+    for rel in all_rels:
+        name = rel.rpartition("/")[2]
+        stem = Path(name).stem.lower()
+        if stem not in ("__init__", "index"):
+            by_stem.setdefault(stem, []).append(rel)
+        parent = rel.rpartition("/")[0]
+        if parent:
+            dirs_by_name.setdefault(
+                parent.rpartition("/")[2].lower(), set()).add(parent)
+            if name.lower() in ("__init__.py", "index.js", "index.ts",
+                                "index.jsx", "index.tsx"):
+                by_stem.setdefault(
+                    parent.rpartition("/")[2].lower(), []).append(rel)
+
+    def reason_for(rel):
+        if rel in skipped_map:
+            return skipped_map[rel]
+        if rel in excluded_map:
+            return excluded_map[rel]
+        if diff_only and rel in pre_diff:
+            return "not selected by --diff (unchanged)"
+        name = rel.rpartition("/")[2]
+        if _is_credential_file(name):
+            return "credential file, excluded whole"
+        if _is_generated_file(name):
+            return "lockfile/generated, excluded"
+        if Path(name).suffix.lower() in BINARY_EXTS:
+            return "binary file, excluded"
+        if rel in candidate_rels:
+            return "not selected (reason not recorded)"
+        return ("not collected — gitignored or filtered by "
+                "--include; exact cause not distinguished")
+
+    # Manifests actually read this run, for the third-party check. A
+    # gitignored/filtered manifest was never read, so "not named in
+    # any manifest" below only ever claims what was checked.
+    manifests = [(rel_of(p), texts[p]) for p in candidates
+                 if p.name.lower() in _MANIFEST_NAMES
+                 or p.name.lower().startswith("requirements")]
+    norm = lambda s: re.sub(r"[-_.]+", "-", s.lower())
+
+    def declared_in(top):
+        for rel, text in manifests:
+            if re.search(r"(?<![\w-])" + re.escape(norm(top))
+                         + r"(?![\w-])", norm(text)):
+                return rel
+        return None
+
+    referenced = {}   # target rel -> {importers}
+    unresolved = {}   # key -> {spec, top, relative, importers}
+    stdlib = getattr(sys, "stdlib_module_names", set())
+    for p in included:
+        importer = rel_of(p)
+        for imp in parse_imports(p.name, texts.get(p) or ""):
+            targets = list(by_stem.get(imp["stem"], []))
+            if imp["top"].lower() != imp["stem"]:
+                for rel in by_stem.get(imp["top"].lower(), []):
+                    if rel not in targets:
+                        targets.append(rel)
+            if any(rel in included_rels for rel in targets):
+                continue  # resolved inside the pack
+            if targets:
+                for rel in targets:
+                    referenced.setdefault(rel, set()).add(importer)
+                continue
+            # Directory (namespace package) import: satisfied by any
+            # packed file under a same-named directory; otherwise the
+            # directory itself is the blind spot.
+            dir_hits = (dirs_by_name.get(imp["stem"], set())
+                        | dirs_by_name.get(imp["top"].lower(), set()))
+            if dir_hits:
+                if any(rel.rpartition("/")[0] in dir_hits
+                       or any(rel.startswith(d + "/") for d in dir_hits)
+                       for rel in included_rels):
+                    continue
+                for d in sorted(dir_hits):
+                    referenced.setdefault(d + "/", set()).add(importer)
+                continue
+            if imp["maybe_name"]:
+                continue  # from .pkg import attr: pkg itself was checked
+            if not imp["relative"]:
+                top = imp["top"]
+                if top.startswith("node:") or top in _JS_BUILTINS \
+                        or top in stdlib:
+                    continue
+                key = ("ext", top)
+            else:
+                # from . import name may name an attribute of the
+                # package's __init__.py, not a missing module.
+                parent = importer.rpartition("/")[0]
+                init = (parent + "/__init__.py").lstrip("/")
+                if imp["spec"].startswith(".") and init in all_rels \
+                        and not imp["spec"].startswith(".."):
+                    continue
+                key = ("rel", imp["spec"])
+            entry = unresolved.setdefault(
+                key, {"spec": imp["spec"], "top": imp["top"],
+                      "relative": imp["relative"], "importers": set()})
+            entry["importers"].add(importer)
+
+    def importer_str(importers):
+        names = sorted(importers)
+        shown = ", ".join(f"`{_display(n)}`" for n in names[:2])
+        if len(names) > 2:
+            shown += f" and {len(names) - 2} more"
+        return shown
+
+    items = []
+    for rel in sorted(referenced):
+        reason = (reason_for(rel.rstrip("/")) if not rel.endswith("/")
+                  else "no file from this directory is in the pack")
+        items.append({
+            "kind": "referenced_excluded", "target": _display(rel),
+            "detail": (f"`{_display(rel)}` — imported by "
+                       f"{importer_str(referenced[rel])}, not in pack "
+                       f"({_display(reason)})")})
+    for key in sorted(unresolved, key=lambda k: (k[0] != "rel", k[1])):
+        e = unresolved[key]
+        who = importer_str(e["importers"])
+        if e["relative"]:
+            items.append({
+                "kind": "unresolved_relative",
+                "target": _display(e["spec"]),
+                "detail": (f"`{_display(e['spec'])}` — relative import "
+                           f"in {who} resolves to nothing in repo; "
+                           f"likely a missing/renamed file (or "
+                           f"generated)")})
+        else:
+            manifest = declared_in(e["top"])
+            if manifest:
+                note = (f"named in `{_display(manifest)}` — likely a "
+                        f"third-party dependency, not in repo "
+                        f"(installed version unverified)")
+            elif manifests:
+                note = ("not in repo, not named in manifest(s) read "
+                        "— third-party if installed or missing; "
+                        "cannot verify offline")
+            else:
+                note = ("not in repo, no manifest read — third-party "
+                        "if installed or missing; cannot verify "
+                        "offline")
+            items.append({
+                "kind": "unresolved_external",
+                "target": _display(e["top"]),
+                "detail": (f"`{_display(e['top'])}` — imported by {who}; "
+                           f"{note}")})
+    flagged = {i["target"] for i in items}
+    for rel in all_rels:
+        kind_label = _is_config_rel(rel)
+        if kind_label and rel not in included_rels \
+                and _display(rel) not in flagged:
+            items.append({
+                "kind": "missing_config", "target": _display(rel),
+                "detail": (f"`{_display(rel)}` — {kind_label} exists, "
+                           f"not in pack ({reason_for(rel)})")})
+    test_rels = [rel for rel in all_rels if _is_test_rel(rel)]
+    missing_tests = [rel for rel in test_rels if rel not in included_rels]
+    if missing_tests:
+        examples = ", ".join(f"`{_display(r)}`"
+                             for r in missing_tests[:3])
+        reasons = sorted({reason_for(r) for r in missing_tests})
+        items.append({
+            "kind": "missing_tests",
+            "target": f"{len(missing_tests)} test file(s)",
+            "detail": (f"{len(missing_tests)} of {len(test_rels)} test "
+                       f"file(s) not in pack (e.g. {examples}; "
+                       f"left out: {'; '.join(reasons)})")})
+    return items
+
+
 def _why_included(p, root, text, terms, base_score, importers,
                   diff_only=False):
     """One-line, judge-proof reason a file is in the pack.
@@ -772,7 +1100,10 @@ def outline_of(name: str, text: str) -> str:
                 clean = clean.split("=>")[0].rstrip() + (
                     " => ..." if "=>" in ln else "")
                 lines.append(clean)
-        return "\n".join(lines[:80])
+        # Same 120-line cap as the Python outline: an 80-line cap
+        # silently dropped the tail of a ~100-declaration file's API,
+        # which is exactly what an outline exists to show.
+        return "\n".join(lines[:120])
     return ""
 
 
@@ -832,6 +1163,7 @@ def _build_pack_once(root, budget, do_redact, diff_only=False,
     files, texts, excluded, oversize = _collect(
         root, exclude=exclude, use_gitignore=changed is None,
         include=include, exclude_patterns=exclude_patterns)
+    pre_diff_candidates = list(files)
     if diff_only:
         if changed is not None:
             keep = lambda p: p.relative_to(root).as_posix() in changed
@@ -1007,6 +1339,15 @@ def _build_pack_once(root, budget, do_redact, diff_only=False,
     saved = (100.0 * (1 - total / naive_total)) if naive_total else 0.0
     redactions = sum(report.values())
     score = quality_score(coverage, representation, redactions, saved)
+    # Blind spots are reported inside the pack, so their tokens count
+    # against the budget: build_pack measures the whole rendered pack
+    # and shrinks content until it fits, report included. The detail
+    # list is capped so a pathological repo cannot make the report
+    # itself the thing that blows the budget.
+    blind_spots = detect_blind_spots(
+        root, included, skipped, excluded, files, texts,
+        exclude=exclude, diff_only=diff_only,
+        pre_diff_candidates=pre_diff_candidates)
     warnings = []
     if not files and include:
         warnings.append(
@@ -1063,7 +1404,36 @@ def _build_pack_once(root, budget, do_redact, diff_only=False,
         f"- Redaction: {'on' if do_redact else 'off'} "
         f"({_plural(redactions, 'secret')} masked; "
         f"credential files excluded whole)\n"
+        + (f"- Blind spots: {len(blind_spots):,} detected "
+           f"(see Blind spots section)\n" if blind_spots else
+           "- Blind spots: none detected\n")
     )
+    if blind_spots:
+        # The report counts against the budget, so cap it at a
+        # quarter of the budget (and 15 lines): a repo with hundreds
+        # of blind spots must not let the audit itself blow the hard
+        # ceiling or starve the content it is auditing. The full
+        # list stays in --json; the count in the header is exact.
+        cap = max(80, display_budget // 4)
+        lines, used = [], 25  # heading + intro, roughly
+        for item in blind_spots[:15]:
+            detail = item["detail"]
+            if len(detail) > 240:
+                detail = detail[:237] + "…"
+            line = f"- {detail}"
+            if lines and used + estimate_tokens(line) > cap:
+                break
+            lines.append(line)
+            used += estimate_tokens(line)
+        if len(blind_spots) > len(lines):
+            lines.append(f"- …and {len(blind_spots) - len(lines):,} "
+                         f"more (full list in --json blind_spots)")
+        blind_section = (
+            "## Blind spots\n\n"
+            "Missing from this pack — absence is not "
+            "non-existence:\n\n" + "\n".join(lines) + "\n")
+    else:
+        blind_section = ""
     if do_redact:
         # Only nonzero rows: eleven rows of zeros waste pack tokens and
         # bury the hits that matter.
@@ -1088,7 +1458,8 @@ def _build_pack_once(root, budget, do_redact, diff_only=False,
         sk = "## Skipped\n\n" + "\n".join(lines) + "\n"
     else:
         sk = "## Skipped\n\nNone\n"
-    md = "\n".join(x for x in (header, red_section, tree, body, sk) if x)
+    md = "\n".join(x for x in (header, blind_section, red_section,
+                               tree, body, sk) if x)
     stats = {
         "root": root_name,
         "mode": mode,
@@ -1122,6 +1493,8 @@ def _build_pack_once(root, budget, do_redact, diff_only=False,
         "secrets_masked": redactions,
         "secrets_by_type": {k: v for k, v in report.items() if v},
         "import_boosted_files": boosted,
+        "blind_spot_count": len(blind_spots),
+        "blind_spots": blind_spots[:50],
         "warnings": warnings,
     }
     if return_report:
@@ -1160,6 +1533,7 @@ def comparison_stats(stats):
             stats.get("credential_files_excluded", 0),
         "redaction_on": bool(stats.get("redaction_on", True)),
         "quality_score": stats.get("quality_score"),
+        "blind_spot_count": stats.get("blind_spot_count", 0),
     }
 
 
@@ -1206,7 +1580,14 @@ def format_comparison(stats) -> str:
         f"{c['candidate_coverage_pct']:.0f}% |\n"
         f"{focus_row}"
         f"| Secret interception | {naive_secrets} | {pack_secrets} |\n"
-        f"| Quality score | n/a (unaudited) | "
+        f"| Blind spots | unknown (unaudited dump) | "
+        + (f"{_plural(c['blind_spot_count'], 'blind spot')} detected "
+           f"and listed in the pack (referenced-but-excluded, "
+           f"unresolved imports, missing config/tests) |\n"
+           if c["blind_spot_count"] else
+           "none detected (imports resolve in-pack, no config/test "
+           "file left out) |\n")
+        + f"| Quality score | n/a (unaudited) | "
         f"{c['quality_score']}/100 |\n\n"
         "Naive tokens count candidate files only; credential/excluded "
         "files are never read, so a real naive dump is larger and its "
@@ -1370,7 +1751,8 @@ def main(argv=None):
     ap.add_argument("--compare", action="store_true",
                     help="also print a naive-dump vs ContextPack "
                          "comparison (tokens, coverage, secret "
-                         "interception); stdout in file mode, stderr "
+                         "interception, blind spots); stdout in file "
+                         "mode, stderr "
                          "with --stdout, inside the JSON with --json")
     ap.add_argument("--diff", action="store_true",
                     help="only pack git-changed/untracked files "
@@ -1444,7 +1826,8 @@ def main(argv=None):
                f"~{tokens:,} content tokens, "
                f"~{stats['pack_tokens']:,} whole pack "
                f"(budget {args.budget:,}), "
-               f"{_plural(secrets, 'secret')} masked")
+               f"{_plural(secrets, 'secret')} masked, "
+               f"{_plural(stats['blind_spot_count'], 'blind spot')}")
     try:
         if to_stdout:
             sys.stdout.write(md if md.endswith("\n") else md + "\n")

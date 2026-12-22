@@ -46,8 +46,37 @@ around the three things that actually go wrong:
 
 Every pack opens with an audit header: focus terms, files included
 (full / outline-only / truncated), coverage, a naive `cat` baseline with
-% tokens saved, a deterministic quality score (0–100), and the redaction
-report. `--diff` packs only git-changed/untracked files for cheap follow-ups.
+% tokens saved, a deterministic quality score (0–100), the redaction
+report, and a **blind-spot report**: what the pack does *not* contain, so
+absence is not mistaken for non-existence — by you or by the model.
+It lists files imported by included files but left out (with the importer
+and the reason where it can be determined: over budget, `--exclude`,
+credential, lockfile; gitignored vs `--include`-filtered is stated as
+indistinguishable rather than guessed), unresolved imports (a relative
+import resolving to nothing is likely a missing/renamed file; a bare
+import resolving to nothing is likely third-party, named in a manifest or
+not — installation cannot be verified offline, and the report says so),
+and config/CI/test files that exist but were not packed. No blind spots
+is stated explicitly (`- Blind spots: none detected`), never left silent.
+The report lives inside the pack and counts against the budget — capped
+at a quarter of it and 15 lines, full list in `--json` — so the audit
+itself can never blow the hard ceiling. `--diff` packs only git-changed/untracked files for cheap follow-ups.
+
+A pack with blind spots opens like this (real run):
+
+```text
+- Blind spots: 5 detected (see Blind spots section)
+
+## Blind spots
+
+Missing from this pack — absence is not non-existence:
+
+- `db.py` — imported by `auth.py`, not in pack (not collected — gitignored or filtered by --include; exact cause not distinguished)
+- `.missing_sibling` — relative import in `auth.py` resolves to nothing in repo; likely a missing/renamed file (or generated)
+- `requests` — imported by `auth.py`; not in repo, no manifest read — third-party if installed or missing; cannot verify offline
+- `pyproject.toml` — project config exists, not in pack (excluded by --exclude)
+- 1 of 1 test file(s) not in pack (e.g. `tests/test_auth.py`; left out: excluded by --exclude)
+```
 The budget is a whole-pack ceiling, not a target: header/tree/audit overhead
 is measured and the content budget shrunk until the rendered pack fits
 (budgets smaller than the overhead itself warn instead of returning empty).
@@ -75,16 +104,17 @@ python3 contextpack.py --help                           # examples + exit codes
 
 ```text
 $ python3 contextpack.py . --budget 500 --focus 'fix auth token refresh' --compare
-Wrote contextpack.md: 5 files included, 0 skipped, 1 excluded, ~127 content tokens, ~466 whole pack (budget 500), 1 secret masked
+Wrote contextpack.md: 5 files included, 0 skipped, 1 excluded, ~127 content tokens, ~473 whole pack (budget 500), 1 secret masked, 0 blind spots
 ## Comparison: naive dump vs ContextPack
 
 | Metric | Naive dump | ContextPack |
 |---|---|---|
-| Tokens sent | ~3,112 (all 5 candidate files, no budget) | ~466 whole pack (budget 500, saved 85% vs naive) |
+| Tokens sent | ~3,112 (all 5 candidate files, no budget) | ~473 whole pack (budget 500, saved 85% vs naive) |
 | Files represented | 5 of 5 candidate files, plus 1 excluded file included whole | 5 of 5 candidate files (1 outline-only, 0 truncated), 1 file excluded and audited |
 | Candidate coverage (outline = 25% credit) | 100% | 28% |
 | Focus-relevant coverage | 100% (dumps everything) | 100% |
 | Secret interception | at least 1 secret sent verbatim + 1 credential file included whole | 1 secret masked, 1 credential file excluded whole, 0 known secrets sent |
+| Blind spots | unknown (unaudited dump) | none detected (imports resolve in-pack, no config/test file left out) |
 | Quality score | n/a (unaudited) | 93/100 |
 ```
 
@@ -150,12 +180,15 @@ Exit codes: `0` pack written, `1` `--fail-on-secret` found a secret
   nested ignore files, but `**` semantics are fnmatch-approximate.
 - Focus ranking is lexical, not semantic; it rewards files that name the
   task's terms. The import graph is one hop and matches by file stem,
-  so same-stem files in different folders are all boosted.
+  so same-stem files in different folders are all boosted. Blind-spot
+  detection shares that stem matching (plus folder aliases for
+  `index`/`__init__`), only follows imports of *included* files, and
+  cannot verify offline whether an unresolved bare import is installed.
 
 ## Tests
 
 ```bash
-python3 -m unittest -v   # 62 tests
+python3 -m unittest -v   # 70 tests
 ```
 
 ## AI tools used
@@ -166,4 +199,4 @@ verification were done by a human.
 
 ## Task-success benchmark
 
-`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 84% of naive tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 13% of key symbols for head truncation at the same budget. Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.
+`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 86% of naive tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 7% of key symbols for head truncation at the same budget. Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.

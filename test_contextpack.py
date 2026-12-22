@@ -976,3 +976,187 @@ class TestBenchmark(unittest.TestCase):
         report = bm.format_report([bm.run_task(bm.TASKS[0])])
         self.assertIn("not** a live LLM task-success", report)
         self.assertIn("head truncation", report)
+
+
+class TestBlindSpots(unittest.TestCase):
+    """Blind Spot Detector: the pack reports what it does NOT
+    contain -- referenced-but-excluded files (with importer and
+    reason), unresolved imports (relative = likely missing, bare =
+    likely third-party, uncertainty stated), and config/test files
+    left out. The report lives inside the pack, so it counts
+    against the hard budget."""
+
+    def test_referenced_file_excluded_by_budget_names_importer(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "auth.py").write_text("import db\n")
+            (root / "db.py").write_text("x = 1\n")
+            items = cp.detect_blind_spots(
+                root, included=[root / "auth.py"],
+                skipped=[(root / "db.py", "over budget")], excluded=[],
+                candidates=[root / "auth.py", root / "db.py"],
+                texts={root / "auth.py": "import db\n",
+                       root / "db.py": "x = 1\n"})
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["kind"], "referenced_excluded")
+            self.assertIn("`db.py`", items[0]["detail"])
+            self.assertIn("imported by `auth.py`", items[0]["detail"])
+            self.assertIn("over budget", items[0]["detail"])
+
+    def test_referenced_gitignored_and_credential_reasons(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "auth.py").write_text(
+                "import secret_config\nimport credentials\n")
+            (root / "secret_config.py").write_text("X = 1\n")
+            (root / "credentials.json").write_text("{}\n")
+            (root / ".gitignore").write_text("secret_config.py\n")
+            md, inc, skipped, tokens, report, stats = cp.build_pack(
+                root, budget=5000, do_redact=True, return_report=True)
+            self.assertIn("## Blind spots", md)
+            by_target = {i["target"]: i for i in stats["blind_spots"]}
+            self.assertIn("secret_config.py", by_target)
+            # Gitignored vs --include-filtered cannot be told apart
+            # after collection; the report must say so, not guess.
+            self.assertIn("exact cause not distinguished",
+                          by_target["secret_config.py"]["detail"])
+            self.assertIn("credentials.json", by_target)
+            self.assertIn("credential file",
+                          by_target["credentials.json"]["detail"])
+            self.assertIn(
+                f"- Blind spots: {stats['blind_spot_count']} detected",
+                md)
+
+    def test_unresolved_relative_vs_third_party_vs_stdlib(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "main.py").write_text(
+                "import os\nimport requests\nimport mystery_lib\n"
+                "from . import missing_sibling\n")
+            (root / "pyproject.toml").write_text(
+                '[project]\ndependencies = ["requests>=2"]\n')
+            md, inc, skipped, tokens, report, stats = cp.build_pack(
+                root, budget=5000, do_redact=True, return_report=True)
+            by_target = {i["target"]: i for i in stats["blind_spots"]}
+            # Stdlib is not a blind spot.
+            self.assertNotIn("os", by_target)
+            rel = by_target[".missing_sibling"]
+            self.assertEqual(rel["kind"], "unresolved_relative")
+            self.assertIn("likely a missing/renamed file", rel["detail"])
+            declared = by_target["requests"]
+            self.assertEqual(declared["kind"], "unresolved_external")
+            self.assertIn("named in `pyproject.toml`",
+                          declared["detail"])
+            self.assertIn("likely a third-party dependency",
+                          declared["detail"])
+            unknown = by_target["mystery_lib"]
+            self.assertIn("cannot verify offline", unknown["detail"])
+            # pyproject was packed, so it is not a missing config.
+            self.assertNotIn("pyproject.toml", by_target)
+
+    def test_unresolved_js_relative_and_bare(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "app.js").write_text(
+                "import React from 'react';\n"
+                "import { gone } from './gone.js';\n"
+                "import fs from 'node:fs';\n")
+            (root / "package.json").write_text(
+                '{"dependencies": {"react": "^18"}}\n')
+            md, inc, skipped, tokens, report, stats = cp.build_pack(
+                root, budget=5000, do_redact=True, return_report=True)
+            by_target = {i["target"]: i for i in stats["blind_spots"]}
+            self.assertEqual(by_target["./gone.js"]["kind"],
+                             "unresolved_relative")
+            self.assertIn("named in `package.json`",
+                          by_target["react"]["detail"])
+            self.assertNotIn("node:fs", by_target)
+            self.assertNotIn("fs", by_target)
+
+    def test_missing_config_ci_and_tests_grouped(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "main.py").write_text("print(1)\n")
+            (root / "pyproject.toml").write_text("[project]\n")
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "on: [push]\n")
+            (root / "tests").mkdir()
+            (root / "tests" / "test_main.py").write_text(
+                "def test_x():\n    pass\n")
+            (root / "tests" / "test_more.py").write_text(
+                "def test_y():\n    pass\n")
+            md, inc, skipped, tokens, report, stats = cp.build_pack(
+                root, budget=5000, do_redact=True, return_report=True,
+                exclude_patterns=["pyproject.toml", "ci.yml",
+                                  "tests/**"])
+            kinds = [i["kind"] for i in stats["blind_spots"]]
+            self.assertEqual(kinds.count("missing_config"), 2)
+            self.assertEqual(kinds.count("missing_tests"), 1)
+            details = " ".join(i["detail"]
+                               for i in stats["blind_spots"])
+            self.assertIn("project config exists", details)
+            self.assertIn("CI config exists", details)
+            self.assertIn("2 of 2 test file(s)", details)
+            self.assertIn("tests/test_main.py", details)
+
+    def test_no_blind_spots_said_explicitly(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "auth.py").write_text(
+                "import os\nfrom session_store import load\n")
+            (root / "session_store.py").write_text(
+                "def load():\n    return None\n")
+            md, inc, skipped, tokens, report, stats = cp.build_pack(
+                root, budget=5000, do_redact=True, return_report=True)
+            self.assertEqual(stats["blind_spot_count"], 0)
+            self.assertEqual(stats["blind_spots"], [])
+            self.assertIn("- Blind spots: none detected", md)
+            self.assertNotIn("## Blind spots", md)
+            table = cp.format_comparison(stats)
+            self.assertIn("| Blind spots | unknown (unaudited dump) "
+                          "| none detected", table)
+            self.assertEqual(stats["comparison"]["blind_spot_count"], 0)
+
+    def test_blind_spot_report_counts_against_budget(self):
+        # Many blind spots, tight budget: the report is inside the
+        # pack and capped, so the whole pack still fits -- the hard
+        # budget is not blown by the audit itself.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            imports = "".join(f"import missing_mod_{i}\n"
+                              for i in range(30))
+            (root / "main.py").write_text(imports + "print(1)\n")
+            (root / "pyproject.toml").write_text("[project]\n")
+            md, inc, skipped, tokens, report, stats = cp.build_pack(
+                root, budget=800, do_redact=True, return_report=True,
+                exclude_patterns=["pyproject.toml"])
+            self.assertGreater(stats["blind_spot_count"], 15)
+            self.assertIn("## Blind spots", md)
+            self.assertIn("more (full list in --json blind_spots)", md)
+            self.assertLessEqual(stats["pack_tokens"], 800)
+            self.assertFalse(stats["over_budget"])
+            self.assertEqual(
+                stats["comparison"]["blind_spot_count"],
+                stats["blind_spot_count"])
+            table = cp.format_comparison(stats)
+            self.assertIn("blind spots detected and listed", table)
+
+    def test_parse_imports_relative_and_bare(self):
+        py = cp.parse_imports(
+            "a.py", "import os.path\nfrom .pkg import mod\n"
+                    "from . import sibling\nimport requests as r\n")
+        by_spec = {i["spec"]: i for i in py}
+        self.assertFalse(by_spec["os.path"]["relative"])
+        self.assertEqual(by_spec["os.path"]["top"], "os")
+        self.assertTrue(by_spec[".pkg"]["relative"])
+        self.assertTrue(by_spec[".pkgmod"]["maybe_name"])
+        self.assertTrue(by_spec[".sibling"]["relative"])
+        self.assertFalse(by_spec[".sibling"]["maybe_name"])
+        js = cp.parse_imports(
+            "a.js", "import x from './util/helper.js';\n"
+                    "import y from '@scope/pkg';\n")
+        by_spec = {i["spec"]: i for i in js}
+        self.assertTrue(by_spec["./util/helper.js"]["relative"])
+        self.assertEqual(by_spec["./util/helper.js"]["stem"], "helper")
+        self.assertEqual(by_spec["@scope/pkg"]["top"], "@scope/pkg")
