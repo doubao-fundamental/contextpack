@@ -11,6 +11,13 @@ For each task we measure, at the same token budget:
                        cut at the budget (what "just paste the repo"
                        degrades to when it does not fit)
   * ContextPack     -- focus-ranked pack under the same hard budget
+  * grep baseline   -- the manual workflow this replaces: grep the
+                       focus keywords, paste the matching files whole
+                       (most hits first) until the same budget runs out
+
+The three tasks are framed as bug-fix scenarios (a secret leaking into
+a pack, a queue-cut stealing a machine, a fix pack writing wrong
+files): same bug, same budget, three ways of feeding context.
 
 Metrics are the ones that can be measured honestly offline: tokens,
 key-file hit rate, key-symbol presence in the text the model would
@@ -31,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 TASKS = [
     {
         "name": "contextpack: secret redaction + hard budget",
+        "bug": "a secret survives into the pack / pack busts its budget",
         "root": HERE,
         "focus": "secret redaction hard token budget fail on secret",
         "budget": 4000,
@@ -41,6 +49,7 @@ TASKS = [
     },
     {
         "name": "dormlaundry: fair queue, block queue-cuts",
+        "bug": "a queue-cutter starts a machine reserved for someone else",
         "root": HERE / "../../cosmo/project",
         "focus": "fair queue block queue cut reservation expiry promote",
         "budget": 4000,
@@ -50,6 +59,7 @@ TASKS = [
     },
     {
         "name": "agentready: repo scan + fix pack",
+        "bug": "generated fix pack writes the wrong files on apply",
         "root": HERE / "../../developerweek",
         "focus": "scan repo score findings generate fixpack apply write files",
         "budget": 4000,
@@ -75,6 +85,38 @@ def _head_truncation(root, budget, exclude=None):
             included.append(rel)
         else:
             # Partial file: keep the head that fits, like a paste cut.
+            room = budget - used
+            if room > 50:
+                parts.append(chunk[: room * 4])
+                included.append(rel + " (partial)")
+            break
+    return "".join(parts), included
+
+
+def _grep_baseline(root, budget, focus, exclude=None):
+    """Manual grep workflow: rank candidate files by total focus-keyword
+    hits (case-insensitive substring, like `grep -c`), paste whole
+    files most-hits-first until the budget runs out, partial last file.
+    No redaction, no outline, no blind-spot audit -- exactly what a
+    person pasting grep results into a chat actually sends."""
+    files, texts, _excluded, _over = cp._collect(
+        root, exclude_patterns=exclude)
+    terms = [t.lower() for t in focus.split() if len(t) > 2]
+    def hits(p):
+        low = texts[p].lower()
+        return sum(low.count(t) for t in terms)
+    ranked = sorted(files, key=lambda p: (-hits(p),
+                    p.relative_to(root).as_posix()))
+    parts, used, included = [], 0, []
+    for p in ranked:
+        if hits(p) == 0:
+            break
+        rel = p.relative_to(root).as_posix()
+        chunk = f"\n## {rel}\n" + texts[p]
+        t = cp.estimate_tokens(chunk)
+        if used + t <= budget:
+            parts.append(chunk); used += t; included.append(rel)
+        else:
             room = budget - used
             if room > 50:
                 parts.append(chunk[: room * 4])
@@ -121,6 +163,8 @@ def run_task(task):
         exclude_patterns=task.get("exclude"))
     pack_included = [i["path"] for i in stats["included"]]
     head_text, head_included = _head_truncation(root, budget, task.get("exclude"))
+    grep_text, grep_included = _grep_baseline(
+        root, budget, task["focus"], task.get("exclude"))
     naive = stats["naive_tokens"]
     return {
         "name": task["name"],
@@ -140,6 +184,12 @@ def run_task(task):
             "tokens": cp.estimate_tokens(head_text),
             **_hits(head_text, head_included, task),
         },
+        "grep": {
+            "tokens": cp.estimate_tokens(grep_text),
+            "files_pasted": grep_included,
+            **_hits(grep_text, grep_included, task),
+        },
+        "bug": task.get("bug", ""),
         "naive": {"tokens": naive, "key_file_pct": 100.0,
                   "key_symbol_pct": 100.0},
     }
@@ -186,6 +236,46 @@ def format_report(results):
             f"symbols in front of the model, vs {head_sym:.0f}% for "
             f"head truncation at the same budget. Naive keeps 100% "
             f"only by sending everything, secrets included.",
+        ]
+        grep_sym = sum(r["grep"]["key_symbol_pct"]
+                       for r in done) / len(done)
+        lines += [
+            "",
+            "## Same-bug duel: whole repo vs grep vs ContextPack",
+            "",
+            "Three real bug-fix scenarios, same budget for grep and "
+            "ContextPack. Grep = focus keywords searched, matching "
+            "files pasted whole most-hits-first (the manual workflow). "
+            "Whole repo = naive dump, no budget. **Honest limits: "
+            "n=3 scenarios only -- a small sample, not a statistical "
+            "claim; key-symbol presence is an offline answerability "
+            "proxy, NOT a measured LLM fix rate (no model was called, "
+            "so no repair pass rate is claimed).**",
+            "",
+            "| Bug scenario | Whole repo tokens / symbols | Grep "
+            "tokens / symbols | ContextPack tokens / symbols |",
+            "|---|---|---|---|",
+        ]
+        for r in done:
+            lines.append(
+                f"| {r['bug']} | {r['naive_tokens']:,} / 100% "
+                f"| {r['grep']['tokens']:,} / "
+                f"{r['grep']['key_symbol_hits']} "
+                f"({r['grep']['key_symbol_pct']:.0f}%) "
+                f"| {r['contextpack']['tokens']:,} / "
+                f"{r['contextpack']['key_symbol_hits']} "
+                f"({r['contextpack']['key_symbol_pct']:.0f}%) |")
+        lines += [
+            "",
+            f"**Duel summary (n=3, small sample):** at the same "
+            f"budget ContextPack kept {pack_sym:.0f}% of key symbols "
+            f"vs {grep_sym:.0f}% for grep-pasting whole files and "
+            f"{head_sym:.0f}% for head truncation; the whole repo "
+            f"keeps 100% only by sending everything (the pack "
+            f"saves {avg_saved:.0f}% of those tokens on average), "
+            f"secrets unredacted and no "
+            f"blind-spot audit. Grep also sends no warning about "
+            f"what it left out -- the pack lists its blind spots.",
         ]
     return "\n".join(lines) + "\n"
 

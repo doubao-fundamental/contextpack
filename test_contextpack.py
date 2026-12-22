@@ -68,6 +68,52 @@ class TestContextPack(unittest.TestCase):
         self.assertLess(cp.quality_score(10, 10, 5, 0),
                         cp.quality_score(90, 90, 0, 50))
 
+
+class TestSameBugDuel(unittest.TestCase):
+    """Grep baseline + duel report: same bug, same budget, honest n=3."""
+
+    def test_grep_baseline_pastes_whole_files_most_hits_first(self):
+        import benchmark as bm
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "hot.py").write_text(
+                "def fix_queue_cut():\n    return 'queue cut blocked'\n"
+                + "# queue cut\n" * 5)
+            (root / "cold.py").write_text("x = 1\n" * 200)
+            (root / "none.py").write_text("y = 2\n")
+            text, included = bm._grep_baseline(
+                root, 4000, "queue cut blocked")
+            self.assertEqual(included[0], "hot.py")
+            self.assertNotIn("none.py", included)  # zero hits: not pasted
+            self.assertIn("fix_queue_cut", text)
+
+    def test_grep_baseline_respects_budget(self):
+        import benchmark as bm
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "big.py").write_text("# queue\n" + "x=1\n" * 5000)
+            text, included = bm._grep_baseline(root, 500, "queue")
+            self.assertLessEqual(cp.estimate_tokens(text), 520)
+            self.assertTrue(included[0].endswith("(partial)"))
+
+    def test_duel_report_honest_small_sample(self):
+        import benchmark as bm
+        results = [bm.run_task(t) for t in bm.TASKS]
+        done = [r for r in results if "skipped" not in r]
+        self.assertEqual(len(done), 3)
+        for r in done:
+            self.assertIn("grep", r)
+            self.assertTrue(r["bug"])
+            self.assertLessEqual(r["grep"]["tokens"], r["budget"] + 20)
+            self.assertLessEqual(
+                r["contextpack"]["tokens"], r["budget"])
+        report = bm.format_report(results)
+        self.assertIn("Same-bug duel", report)
+        self.assertIn("n=3", report)
+        self.assertIn("small sample", report)
+        self.assertIn("NOT a measured LLM fix rate", report)
+        self.assertIn("no repair pass rate is claimed", report)
+
 if __name__ == "__main__":
     unittest.main()
 
