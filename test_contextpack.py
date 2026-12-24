@@ -1259,5 +1259,61 @@ class TestPolish20261224(unittest.TestCase):
         self.assertEqual(stats["blind_spot_count"], 0)
 
 
+class TestBugScan20261224(unittest.TestCase):
+    """Severe-bug scan regressions: crashes, budget bust, ReDoS, leaks."""
+
+    def test_malformed_notebook_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "a.ipynb").write_text('{"cells": {"x": 1}}')
+            (root / "b.ipynb").write_text('{"cells": [123]}')
+            (root / "c.ipynb").write_text(
+                '{"cells": [{"cell_type": "code", "source": [1, 2]}]}')
+            (root / "ok.py").write_text("x = 1\n")
+            md, inc, skipped, tokens = cp.build_pack(
+                root, budget=5000, do_redact=True)
+            self.assertIn("ok.py", [p.name for p in inc])
+
+    def test_many_small_files_still_fit_budget(self):
+        # Tree/audit overhead grows with included count; shrinking
+        # must continue until the whole pack fits, not bust 2-3x.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for i in range(500):
+                (root / f"f{i}.py").write_text(f"x = {i}\n" + "y = 2\n" * 20)
+            md, inc, skipped, tokens, report, stats = cp.build_pack(
+                root, budget=4000, do_redact=True, return_report=True)
+            self.assertFalse(stats["over_budget"])
+            self.assertLessEqual(stats["pack_tokens"], 4000)
+
+    def test_redaction_no_catastrophic_backtracking(self):
+        import time
+        for text in ("A" * 200_000,
+                     ("a_" * 450 + "!\n") * 200,
+                     'password = "' + "a" * 100_000):
+            start = time.time()
+            cp.redact(text)
+            self.assertLess(time.time() - start, 2.0)
+
+    def test_truncated_pem_and_auth_token_masked(self):
+        pem = ("-----BEGIN RSA PRIVATE KEY-----\n"
+               "MIIEowIBAAKCAQEAsecretmaterial\n(no end line)")
+        self.assertNotIn("secretmaterial", cp.redact(pem))
+        self.assertNotIn("abcdef1234567890",
+                         cp.redact("Authorization: Token abcdef1234567890"))
+        self.assertNotIn("w0rd", cp.redact("password = pass@w0rd!secret"))
+
+    def test_non_utf8_filename_does_not_crash_write(self):
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            fd = os.open(os.path.join(os.fsencode(d), b"bad\xffname.py"),
+                         os.O_CREAT | os.O_WRONLY)
+            os.write(fd, b"x = 1\n")
+            os.close(fd)
+            md, inc, skipped, tokens = cp.build_pack(
+                Path(d), budget=5000, do_redact=True)
+            md.encode("utf-8")  # must not raise
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -92,6 +92,13 @@ _REDACTION_TYPES = [
      re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
                 r"-----END [A-Z ]*PRIVATE KEY-----", re.S),
      "[REDACTED PRIVATE KEY]"),
+    # Truncated key block (no END line -- copy/paste accidents are
+    # common): a BEGIN header followed by base64 body lines is key
+    # material even without the footer, and must not pass through.
+    ("private_key",
+     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*\n"
+                r"(?:[A-Za-z0-9+/=]{16,}[ \t]*\n?)+"),
+     "[REDACTED PRIVATE KEY]"),
     ("github_token",
      re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})"),
      "[REDACTED]"),
@@ -119,12 +126,18 @@ _REDACTION_TYPES = [
     ("jwt",
      re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
      "[REDACTED]"),
+    # Bounded scheme/userinfo lengths: unbounded, this pattern is
+    # O(n^2) on any long alphanumeric run (base64 blobs, wrapped
+    # data) -- 200k chars took ~48s. Real schemes/userinfo are short.
     ("url_credentials",
-     re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)"),
+     re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}://[^/\s:@]{1,64}:)"
+                r"([^/\s@]{1,256})(@)"),
      r"\1[REDACTED]\3"),
     ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
     ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
-    ("bearer_token", re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]+"),
+    ("bearer_token",
+     re.compile(r"(?i)((?:Authorization\s*:\s*Token|Bearer)\s+)"
+                r"[A-Za-z0-9._\-]+"),
      r"\1[REDACTED]"),
     # Bare provider tokens with unmistakable prefixes (assignment-shaped
     # forms are already covered by the generic pattern below):
@@ -153,26 +166,26 @@ _REDACTION_TYPES = [
     # only long values, so {"token": "fresh"} survives unmangled.
     ("assignment",
      re.compile(
-         r"(?i)([\"'])((?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
+         r"(?i)([\"'])((?:[A-Za-z0-9]+[_-]){0,4}(?:password|passwd|pwd|"
          r"api[_-]?key|secret(?:[_-](?:access[_-]?key|key))?|"
          r"private[_-]?key|access[_-]?key|credentials?)"
-         r"(?:[_-](?:id|hash|key|value))*)\1(\s*:\s*)"
+         r"(?:[_-](?:id|hash|key|value)){0,3})\1(\s*:\s*)"
          r"([\"'])(?!\[REDACTED)(?!None[\"']|null[\"']|changeme|example|your[-_]|xxx|\$\{|<\w)"
          r"[^'\"]{4,}\4"),
      r"\1\2\1\3[REDACTED]"),
     ("assignment",
      re.compile(
-         r"(?i)([\"'])((?:[A-Za-z0-9]+[_-])*(?:token|auth)"
-         r"(?:[_-](?:id|hash|key|value))*)\1(\s*:\s*)"
+         r"(?i)([\"'])((?:[A-Za-z0-9]+[_-]){0,4}(?:token|auth)"
+         r"(?:[_-](?:id|hash|key|value)){0,3})\1(\s*:\s*)"
          r"([\"'])(?!\[REDACTED)[^'\"]{12,}\4"),
      r"\1\2\1\3[REDACTED]"),
     ("assignment",
      re.compile(
          r"(?i)(?<![A-Za-z0-9])"
-         r"((?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|api[_-]?key|"
+         r"((?:[A-Za-z0-9]+[_-]){0,4}(?:password|passwd|pwd|api[_-]?key|"
          r"secret(?:[_-](?:access[_-]?key|key))?|private[_-]?key|"
          r"access[_-]?key|token|auth|credentials?)"
-         r"(?:[_-](?:id|hash|key|value))*)"
+         r"(?:[_-](?:id|hash|key|value)){0,3})"
          r"(\s*[:=]\s*)"
          r"(?:(['\"])(?!\[REDACTED)(?!None['\"]|null['\"]|changeme|example|your[-_]|xxx|\$\{|<\w)"
          r"[^'\"]{4,}\3"
@@ -182,7 +195,7 @@ _REDACTION_TYPES = [
          # not a secret.
          r"(?!(?:password|passwd|pwd|api[_-]?key|secret|token|auth|"
          r"credential)\b)"
-         r"[A-Za-z0-9_\-./+=]{4,}(?![\w(\[]))"),
+         r"[A-Za-z0-9_\-./+=@!#$%^*~]{4,}(?![\w(\[]))"),
      r"\1\2[REDACTED]"),
 ]
 
@@ -364,11 +377,17 @@ def _notebook_text(text: str):
         cells = nb["cells"]
     except (ValueError, KeyError, TypeError):
         return None
+    if not isinstance(cells, list):
+        return None
     out = []
     for cell in cells:
+        if not isinstance(cell, dict):
+            continue
         src = cell.get("source", "")
         if isinstance(src, list):
-            src = "".join(src)
+            src = "".join(part for part in src if isinstance(part, str))
+        if not isinstance(src, str):
+            continue
         if src.strip():
             kind = cell.get("cell_type", "code")
             out.append(f"# %% [{kind}]\n{src.rstrip()}")
@@ -566,7 +585,10 @@ def _display(rel_posix: str) -> str:
     newlines in a filename must not break the pack's structure, and a
     secret-shaped filename (sk-....py) must not leak via the heading,
     tree, or audit -- the pack is built to be pasted elsewhere."""
-    return redact(rel_posix.replace("`", "'")
+    # Surrogateescape bytes from non-UTF-8 filenames must not poison
+    # the pack: writing it as UTF-8 would crash the whole run.
+    safe = rel_posix.encode("utf-8", "replace").decode("utf-8")
+    return redact(safe.replace("`", "'")
                   .replace("\r", "\\r").replace("\n", "\\n"))
 
 
@@ -1398,7 +1420,9 @@ def _build_pack_once(root, budget, do_redact, diff_only=False,
             "verbatim (credential files are still excluded whole)")
     focus_line = ""
     if terms:
-        focus_line = (f"- Focus: {redact(focus)!r} (terms: {', '.join(terms)}; "
+        shown_terms = ", ".join(terms[:12]) + (
+            f", … (+{len(terms) - 12} more)" if len(terms) > 12 else "")
+        focus_line = (f"- Focus: {redact(focus)!r} (terms: {shown_terms}; "
                       f"matched {rel_files} of {len(files)} "
                       f"candidate files)\n")
     if boosted:
@@ -1637,7 +1661,7 @@ def build_pack(root, budget, do_redact, diff_only=False, since_hours=24,
     fitting build leaves >8% of the budget unused while a larger
     build overflowed, probe between the two to reclaim the waste."""
     content_budget = budget
-    result = best = None
+    result = best = fallback = None
     lo = hi = None  # content budgets known to fit / overflow
 
     def rank(res):
@@ -1664,8 +1688,15 @@ def build_pack(root, budget, do_redact, diff_only=False, since_hours=24,
                 break
             content_budget = (lo + hi) // 2
             continue
+        if fallback is None or rank(result) > rank(fallback):
+            fallback = result
         hi = content_budget if hi is None else min(hi, content_budget)
-        if overhead >= budget:
+        if overhead >= budget and not tokens:
+            # Pure header/audit overhead with no content at all:
+            # shrinking cannot help. (With content present, overhead
+            # is mostly the tree of included files and shrinks with
+            # the content budget -- a many-small-files repo at a
+            # small budget must keep shrinking, not bust 2-3x.)
             break
         if lo is not None:
             nxt = (lo + hi) // 2
@@ -1677,7 +1708,9 @@ def build_pack(root, budget, do_redact, diff_only=False, since_hours=24,
                                                 and nxt <= lo):
             break
         content_budget = nxt
-    result = best if best is not None else result
+    # No fitting build (budget below fixed overhead): return the
+    # best over-budget build seen, never an empty shell.
+    result = best if best is not None else (fallback or result)
     md, included, skipped, tokens, report, stats = result
     stats["pack_tokens"] = estimate_tokens(md)
     stats["over_budget"] = stats["pack_tokens"] > budget
@@ -1857,7 +1890,8 @@ def main(argv=None):
             print(json.dumps(stats, ensure_ascii=False)
                   if args.json else summary, file=sys.stderr)
         else:
-            Path(output).write_text(md, encoding="utf-8")
+            Path(output).write_text(md, encoding="utf-8",
+                                    errors="replace")
             print(json.dumps(stats, ensure_ascii=False)
                   if args.json else f"Wrote {output}: {summary}")
     except BrokenPipeError:

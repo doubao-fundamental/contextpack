@@ -9,7 +9,7 @@ Pure Python 3.10+ standard library. No dependencies, no network, runs fully offl
 
 ```bash
 python3 contextpack.py examples/demo-repo --budget 500 --focus "fix auth token refresh" --compare
-python3 -m unittest          # 77 tests, stdlib only, offline
+python3 -m unittest          # 82 tests, stdlib only, offline
 python3 benchmark.py         # same-bug duel; see BENCHMARK.md for honest labels
 ```
 
@@ -214,7 +214,7 @@ Exit codes: `0` pack written, `1` `--fail-on-secret` found a secret
 ## Tests
 
 ```bash
-python3 -m unittest -v   # 77 tests
+python3 -m unittest -v   # 82 tests
 ```
 
 ## AI tools used
@@ -225,4 +225,4 @@ verification were done by a human.
 
 ## Task-success benchmark
 
-`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 87% of naive tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 0% of key symbols for head truncation at the same budget (n=3 scenarios, frozen 2026-12-24; two of the three projects live outside this repo, so a clone re-runs only the ContextPack row). Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.
+`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 88% of naive tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 0% of key symbols for head truncation at the same budget (n=3 scenarios, frozen 2026-12-24; two of the three projects live outside this repo, so a clone re-runs only the ContextPack row). Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.
