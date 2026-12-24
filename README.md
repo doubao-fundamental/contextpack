@@ -5,6 +5,19 @@
 Built in December 2026 for GenHacks (AI, Agentic Systems, Cybersecurity, and Dev Tools track).
 Pure Python 3.10+ standard library. No dependencies, no network, runs fully offline.
 
+## Judge quickstart (60 seconds)
+
+```bash
+python3 contextpack.py . --budget 500 --focus "fix auth token refresh" --compare
+python3 -m unittest          # 73 tests, stdlib only, offline
+python3 benchmark.py         # same-bug duel; see BENCHMARK.md for honest labels
+```
+
+What to look for: the pack never exceeds the whole-pack budget, every
+omission is named in the blind-spot receipt, secrets are masked by type
+(values never shown), and the duel numbers are labelled as a small-sample
+offline symbol-hit proxy — not an LLM fix rate.
+
 ## Why not just paste the repo (or use a generic packer)?
 
 Generic packers dump everything and let the model sort it out — blowing the
@@ -188,7 +201,7 @@ Exit codes: `0` pack written, `1` `--fail-on-secret` found a secret
 ## Tests
 
 ```bash
-python3 -m unittest -v   # 70 tests
+python3 -m unittest -v   # 73 tests
 ```
 
 ## AI tools used
