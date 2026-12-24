@@ -1214,5 +1214,50 @@ class TestBlindSpots(unittest.TestCase):
         self.assertEqual(by_spec["@scope/pkg"]["top"], "@scope/pkg")
 
 
+class TestPolish20261224(unittest.TestCase):
+    """2026-12-24 polish: credential-file and secret-shape expansion,
+    plus the shipped demo fixture reproducing the README Example."""
+
+    def test_credential_file_expansion(self):
+        for name in ("prod.tfvars", ".pgpass", "kubeconfig",
+                     "service-account-prod.json",
+                     "myserviceaccount.json", ".my.cnf"):
+            self.assertTrue(cp._is_credential_file(name), name)
+        for name in ("prod.tfvars.example", "main.tf", "config.json"):
+            self.assertFalse(cp._is_credential_file(name), name)
+
+    def test_new_secret_shapes_masked_bare(self):
+        samples = {
+            "sendgrid_key": "SG." + "A" * 22 + "." + "B" * 43,
+            "shopify_token": "shpat_" + "a1" * 16,
+            "digitalocean_token": "dop_v1_" + "ab" * 32,
+            "azure_connection": "AccountKey=" + "Ab1+" * 20 + "==",
+            "supabase_token": "sbp_" + "cd" * 20,
+        }
+        for kind, value in samples.items():
+            out, counts = cp.redact_with_report(f"leaked {value} end")
+            self.assertNotIn(value, out, kind)
+            self.assertEqual(counts.get(kind), 1, kind)
+        # No false positive on ordinary counters:
+        out, counts = cp.redact_with_report("token_count = 5000\n")
+        self.assertIn("5000", out)
+
+    def test_secret_shape_count_is_24(self):
+        kinds = {name for name, _pat, _repl in cp._REDACTION_TYPES}
+        self.assertEqual(len(kinds), 24)
+
+    def test_demo_fixture_reproduces_readme_example(self):
+        root = Path(__file__).resolve().parent / "examples" / "demo-repo"
+        md, inc, skipped, tokens, report, stats = cp.build_pack(
+            root, budget=500, do_redact=True,
+            focus="fix auth token refresh", return_report=True)
+        self.assertEqual(len(inc), 5)
+        self.assertEqual(stats["tokens"], 82)
+        self.assertEqual(stats["pack_tokens"], 425)
+        self.assertEqual(stats["naive_tokens"], 3067)
+        self.assertEqual(stats["quality_score"], 93)
+        self.assertEqual(stats["blind_spot_count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

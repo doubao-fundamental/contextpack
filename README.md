@@ -8,8 +8,8 @@ Pure Python 3.10+ standard library. No dependencies, no network, runs fully offl
 ## Judge quickstart (60 seconds)
 
 ```bash
-python3 contextpack.py . --budget 500 --focus "fix auth token refresh" --compare
-python3 -m unittest          # 73 tests, stdlib only, offline
+python3 contextpack.py examples/demo-repo --budget 500 --focus "fix auth token refresh" --compare
+python3 -m unittest          # 77 tests, stdlib only, offline
 python3 benchmark.py         # same-bug duel; see BENCHMARK.md for honest labels
 ```
 
@@ -19,6 +19,15 @@ omission is named in the blind-spot receipt, secrets are masked by type
 offline symbol-hit proxy — not an LLM fix rate.
 
 ## Why not just paste the repo (or use a generic packer)?
+
+Repomix and code2prompt pack a repo (or a hand-curated slice) well;
+Repomix even scans for secrets and can fail CI over a token budget.
+ContextPack answers the prior question: given a task and a hard
+ceiling, which files go in, in what form, and what was left out?
+The budget is enforced before rendering — files are selected and
+degraded to outlines until the whole pack fits — secrets are masked
+in place so surrounding context survives, and every omission is
+named in a blind-spot receipt.
 
 Generic packers dump everything and let the model sort it out — blowing the
 budget on irrelevant files, head-truncating the big ones into import lists,
@@ -45,11 +54,12 @@ around the three things that actually go wrong:
    their truncated slice *before* any filler file is packed, so under an
    extreme budget small irrelevant files can never eat the space a
    relevant file needed (filler only fills what relevant files leave).
-3. **Secrets.** Credential files (`.env*`, `*.pem`, `*.key`, `id_rsa`, …)
+3. **Secrets.** Credential files (`.env*`, `*.pem`, `*.key`, `id_rsa`, `*.tfvars`, `.pgpass`, `kubeconfig`, `service-account*.json`, …)
    are **excluded whole** — redaction is best-effort, and a missed shape in
-   a `.env` is a full leak. Everything else is scanned for 19 secret shapes
+   a `.env` is a full leak. Everything else is scanned for 24 secret shapes
    (private keys, GitHub/Slack/Google/Stripe/npm/PyPI/GitLab/HuggingFace
-   tokens, JWTs, URL credentials, OpenAI/Anthropic/AWS keys, Bearer/Basic
+   tokens, JWTs, URL credentials, OpenAI/Anthropic/AWS keys,
+   SendGrid/Shopify/DigitalOcean/Azure/Supabase tokens, Bearer/Basic
    auth, cookies, webhook URLs, credential assignments) with an audit
    report by type, values never shown. `--fail-on-secret` exits 1 for CI
    and `--fail-over-budget` exits 3 when the whole pack exceeds the
@@ -113,18 +123,21 @@ python3 contextpack.py . --include 'src/**' --exclude 'src/gen/**'
 python3 contextpack.py --help                           # examples + exit codes
 ```
 
-## Example (real run)
+## Example (real run on the shipped demo fixture)
+
+The fixture in `examples/demo-repo/` (5 candidate files + a fake `.env`)
+reproduces these numbers exactly — a test asserts them.
 
 ```text
-$ python3 contextpack.py . --budget 500 --focus 'fix auth token refresh' --compare
-Wrote contextpack.md: 5 files included, 0 skipped, 1 excluded, ~127 content tokens, ~473 whole pack (budget 500), 1 secret masked, 0 blind spots
+$ python3 contextpack.py examples/demo-repo --budget 500 --focus 'fix auth token refresh' --compare
+Wrote contextpack.md: 5 files included, 0 skipped, 1 excluded, ~82 content tokens, ~425 whole pack (budget 500), 1 secret masked, 0 blind spots
 ## Comparison: naive dump vs ContextPack
 
 | Metric | Naive dump | ContextPack |
 |---|---|---|
-| Tokens sent | ~3,112 (all 5 candidate files, no budget) | ~473 whole pack (budget 500, saved 85% vs naive) |
+| Tokens sent | ~3,067 (all 5 candidate files, no budget) | ~425 whole pack (budget 500, saved 86% vs naive) |
 | Files represented | 5 of 5 candidate files, plus 1 excluded file included whole | 5 of 5 candidate files (1 outline-only, 0 truncated), 1 file excluded and audited |
-| Candidate coverage (outline = 25% credit) | 100% | 28% |
+| Candidate coverage (outline = 25% credit) | 100% | 26% |
 | Focus-relevant coverage | 100% (dumps everything) | 100% |
 | Secret interception | at least 1 secret sent verbatim + 1 credential file included whole | 1 secret masked, 1 credential file excluded whole, 0 known secrets sent |
 | Blind spots | unknown (unaudited dump) | none detected (imports resolve in-pack, no config/test file left out) |
@@ -201,7 +214,7 @@ Exit codes: `0` pack written, `1` `--fail-on-secret` found a secret
 ## Tests
 
 ```bash
-python3 -m unittest -v   # 73 tests
+python3 -m unittest -v   # 77 tests
 ```
 
 ## AI tools used
@@ -212,4 +225,4 @@ verification were done by a human.
 
 ## Task-success benchmark
 
-`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 86% of naive tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 7% of key symbols for head truncation at the same budget. Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.
+`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 87% of naive tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 0% of key symbols for head truncation at the same budget (n=3 scenarios, frozen 2026-12-24; two of the three projects live outside this repo, so a clone re-runs only the ContextPack row). Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.

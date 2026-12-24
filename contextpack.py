@@ -52,11 +52,19 @@ def _is_credential_file(name: str) -> bool:
     n = name.lower()
     if n in {".env.example", ".env.sample", ".env.template"}:
         return False
+    if n.endswith((".tfvars.example", ".tfvars.sample",
+                   ".tfvars.template")):
+        return False
     return (n == ".env" or n.startswith(".env.")
             or n in {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
                      "credentials", "credentials.json",
-                     ".envrc", ".npmrc", ".netrc", ".pypirc"}
-            or n.endswith(".env") or n.endswith(".ppk"))
+                     ".envrc", ".npmrc", ".netrc", ".pypirc",
+                     ".pgpass", ".my.cnf", "kubeconfig"}
+            or n.endswith(".env") or n.endswith(".ppk")
+            or n.endswith(".tfvars")
+            or (n.endswith(".json")
+                and (n.startswith("service-account")
+                     or "serviceaccount" in n)))
 
 
 # Generated dependency locks / bundles: huge, machine-written, and useless
@@ -118,6 +126,20 @@ _REDACTION_TYPES = [
     ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
     ("bearer_token", re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]+"),
      r"\1[REDACTED]"),
+    # Bare provider tokens with unmistakable prefixes (assignment-shaped
+    # forms are already covered by the generic pattern below):
+    ("sendgrid_key",
+     re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+     "[REDACTED]"),
+    ("shopify_token", re.compile(r"\bshpat_[A-Za-z0-9]{16,}"),
+     "[REDACTED]"),
+    ("digitalocean_token", re.compile(r"\bdop_v1_[a-f0-9]{32,}"),
+     "[REDACTED]"),
+    ("azure_connection",
+     re.compile(r"(?i)(AccountKey=)[A-Za-z0-9+/=]{20,}"),
+     r"\1[REDACTED]"),
+    ("supabase_token", re.compile(r"\bsbp_[A-Za-z0-9]{20,}"),
+     "[REDACTED]"),
     # Generic credential assignment. The keyword may carry identifier
     # prefixes/suffixes -- DATABASE_PASSWORD, client_secret and
     # AWS_SECRET_ACCESS_KEY are the common real-world forms and must

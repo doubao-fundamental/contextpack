@@ -43,7 +43,8 @@ TASKS = [
         "focus": "secret redaction hard token budget fail on secret",
         "budget": 4000,
         "key_files": ["contextpack.py"],
-        "exclude": ["benchmark.py", "BENCHMARK.md"],
+        # examples/ is the shipped demo fixture, not project code:
+        "exclude": ["benchmark.py", "BENCHMARK.md", "examples/**"],
         "key_symbols": ["redact_with_report", "build_pack",
                         "comparison_stats", "estimate_tokens"],
     },
