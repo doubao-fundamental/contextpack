@@ -1285,6 +1285,10 @@ class TestBugScan20261224(unittest.TestCase):
                 root, budget=4000, do_redact=True, return_report=True)
             self.assertFalse(stats["over_budget"])
             self.assertLessEqual(stats["pack_tokens"], 4000)
+            # Header number is content-only; it must not read as the
+            # whole-pack total (that is stats["pack_tokens"]).
+            self.assertIn("- Content tokens:", md)
+            self.assertNotIn("- Estimated tokens:", md)
 
     def test_redaction_no_catastrophic_backtracking(self):
         import time

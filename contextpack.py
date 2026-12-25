@@ -1441,7 +1441,7 @@ def _build_pack_once(root, budget, do_redact, diff_only=False,
         f"- Files skipped: {len(skipped):,} over budget/unreadable, "
         f"{len(excluded):,} excluded before packing "
         f"(credential, lockfile/generated, binary, previous pack)\n"
-        f"- Estimated tokens: {total:,} / {display_budget:,} "
+        f"- Content tokens: {total:,} / {display_budget:,} "
         f"({utilization:.0f}% of budget)\n"
         f"- Naive `cat` everything: ~{naive_total:,} tokens "
         f"(saved {saved:.0f}%)\n"
