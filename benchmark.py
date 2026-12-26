@@ -5,7 +5,7 @@ Three real small projects, three real tasks, ground truth declared up
 front (key files + key symbols a human would need to do the task).
 For each task we measure, at the same token budget:
 
-  * naive dump      -- every candidate file, no budget (the baseline
+  * same-candidate dump -- every candidate file, no budget (the baseline
                        ContextPack exists to replace)
   * head truncation -- candidate files concatenated in path order and
                        cut at the budget (what "just paste the repo"
@@ -206,7 +206,7 @@ def format_report(results):
         "proxy measured offline -- **not** a live LLM task-success "
         "rate; no model was called.",
         "",
-        "| Task | Budget | Naive tokens | ContextPack tokens "
+        "| Task | Budget | Same-candidate dump tokens | ContextPack tokens "
         "(saved) | Key files: pack / head-cut | Key symbols: "
         "pack / head-cut | Focus coverage |",
         "|---|---|---|---|---|---|---|",
@@ -233,17 +233,17 @@ def format_report(results):
         lines += [
             "",
             f"**Summary ({len(done)} of {len(results)} scenarios ran):** "
-            f"ContextPack saved {avg_saved:.0f}% of naive "
+            f"ContextPack saved {avg_saved:.0f}% of same-candidate dump "
             f"tokens on average while keeping {pack_sym:.0f}% of key "
             f"symbols in front of the model, vs {head_sym:.0f}% for "
-            f"head truncation at the same budget. Naive keeps 100% "
+            f"head truncation at the same budget. The same-candidate dump keeps 100% "
             f"only by sending everything, secrets included.",
         ]
         grep_sym = sum(r["grep"]["key_symbol_pct"]
                        for r in done) / len(done)
         lines += [
             "",
-            "## Same-bug duel: whole repo vs grep vs ContextPack",
+            "## Same-bug duel: same-candidate dump vs grep vs ContextPack",
             "",
             f"{len(done)} of {len(results)} real bug-fix scenarios ran here "
             "(sibling projects outside this repo are skipped in a "
@@ -251,13 +251,13 @@ def format_report(results):
             "same budget for grep and "
             "ContextPack. Grep = focus keywords searched, matching "
             "files pasted whole most-hits-first (the manual workflow). "
-            "Whole repo = naive dump, no budget. **Honest limits: "
+            "Same-candidate dump = every candidate file, no budget. **Honest limits: "
             f"n={len(done)} scenarios ran -- a small sample, not a statistical "
             "claim; key-symbol presence is an offline answerability "
             "proxy, NOT a measured LLM fix rate (no model was called, "
             "so no repair pass rate is claimed).**",
             "",
-            "| Bug scenario | Whole repo tokens / symbols | Grep "
+            "| Bug scenario | Same-candidate dump tokens / symbols | Grep "
             "tokens / symbols | ContextPack tokens / symbols |",
             "|---|---|---|---|",
         ]
@@ -275,7 +275,7 @@ def format_report(results):
             f"**Duel summary (n={len(done)} ran of {len(results)}, small sample):** at the same "
             f"budget ContextPack kept {pack_sym:.0f}% of key symbols "
             f"vs {grep_sym:.0f}% for grep-pasting whole files and "
-            f"{head_sym:.0f}% for head truncation; the whole repo "
+            f"{head_sym:.0f}% for head truncation; the same-candidate dump "
             f"keeps 100% only by sending everything (the pack "
             f"saves {avg_saved:.0f}% of those tokens on average), "
             f"secrets unredacted and no "

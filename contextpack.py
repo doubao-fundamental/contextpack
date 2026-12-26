@@ -477,6 +477,10 @@ def _collect(root, exclude=None, use_gitignore=True, include=None,
                         continue
                     text = data.decode("utf-8", errors="ignore")
             text = text.lstrip("\ufeff")
+            # Normalize line endings before any detection: a pack
+            # written on Windows (CRLF) must still be recognized as
+            # a previous pack, not re-packed into the next one.
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
             if filename.lower().endswith(".ipynb"):
                 # Raw notebook JSON is mostly cell outputs/base64
                 # images; pack cell sources only.
@@ -1540,7 +1544,7 @@ def _build_pack_once(root, budget, do_redact, diff_only=False,
         "secrets_by_type": {k: v for k, v in report.items() if v},
         "import_boosted_files": boosted,
         "blind_spot_count": len(blind_spots),
-        "blind_spots": blind_spots[:50],
+        "blind_spots": blind_spots,  # full list; Markdown caps at 15
         "warnings": warnings,
     }
     if return_report:
@@ -1556,7 +1560,7 @@ def comparison_stats(stats):
     budget' (the header's naive total). Credential/excluded files are
     not in that token count -- ContextPack never reads them -- so the
     naive secret exposure is stated as a floor ('at least'): secrets
-    found in candidate files, plus credential files a naive dump
+    found in candidate files, plus credential files a same-candidate dump
     would include whole, contents unscanned by design."""
     naive = stats.get("naive_tokens", 0)
     pack = stats.get("pack_tokens", stats.get("tokens", 0))
@@ -1606,14 +1610,14 @@ def format_comparison(stats) -> str:
         focus_row = (f"| Focus-relevant coverage | 100% (dumps "
                      f"everything) | {c['focus_coverage_pct']:.0f}% |\n")
     return (
-        "## Comparison: naive dump vs ContextPack\n\n"
-        "| Metric | Naive dump | ContextPack |\n"
+        "## Comparison: same-candidate dump vs ContextPack\n\n"
+        "| Metric | Same-candidate dump | ContextPack |\n"
         "|---|---|---|\n"
         f"| Tokens sent | ~{c['naive_tokens']:,} (all "
         f"{_plural(c['candidate_files'], 'candidate file')}, no budget) "
         f"| ~{c['pack_tokens']:,} whole pack (budget "
         f"{c['budget']:,}, saved {c['saved_pct_vs_naive']:.0f}% "
-        f"vs naive) |\n"
+        f"vs same-candidate dump) |\n"
         f"| Files represented | {c['candidate_files']:,} of "
         f"{c['candidate_files']:,} candidate files, plus "
         f"{_plural(c['files_excluded'], 'excluded file')} included "
@@ -1635,8 +1639,8 @@ def format_comparison(stats) -> str:
            "file left out) |\n")
         + f"| Quality score | n/a (unaudited) | "
         f"{c['quality_score']}/100 |\n\n"
-        "Naive tokens count candidate files only; credential/excluded "
-        "files are never read, so a real naive dump is larger and its "
+        "Same-candidate dump tokens count candidate files only; credential/excluded "
+        "files are never read, so a real same-candidate dump is larger and its "
         "secret exposure is a floor, not a total.")
 
 

@@ -13,6 +13,9 @@ python3 -m unittest          # 82 tests, stdlib only, offline
 python3 benchmark.py         # same-bug duel; see BENCHMARK.md for honest labels
 ```
 
+Fresh clone runs 1/3 scenarios; the frozen n=3 results include two
+external projects and are not fully reproducible from this repo.
+
 What to look for: the pack never exceeds the whole-pack budget, every
 omission is named in the blind-spot receipt, secrets are masked by type
 (values never shown), and the duel numbers are labelled as a small-sample
@@ -29,9 +32,8 @@ degraded to outlines until the whole pack fits — secrets are masked
 in place so surrounding context survives, and every omission is
 named in a blind-spot receipt.
 
-Generic packers dump everything and let the model sort it out — blowing the
-budget on irrelevant files, head-truncating the big ones into import lists,
-and happily including the `.env` you forgot about. ContextPack is built
+Plain concatenation or a manually curated dump can include an unintended
+`.env`; ContextPack additionally reports what was omitted. It is built
 around the three things that actually go wrong:
 
 1. **Relevance.** `--focus "fix auth token refresh"` ranks files by task
@@ -68,7 +70,7 @@ around the three things that actually go wrong:
    Symlinks are never followed, so a link can't smuggle `~/.ssh` into a prompt.
 
 Every pack opens with an audit header: focus terms, files included
-(full / outline-only / truncated), coverage, a naive `cat` baseline with
+(full / outline-only / truncated), coverage, a same-candidate dump baseline with
 % tokens saved, a deterministic quality score (0–100), the redaction
 report, and a **blind-spot report**: what the pack does *not* contain, so
 absence is not mistaken for non-existence — by you or by the model.
@@ -116,7 +118,7 @@ the pack marks file contents as data, not instructions.
 python3 contextpack.py . --focus "fix auth token refresh"
 python3 contextpack.py . --diff --budget 8k             # only changed files
 python3 contextpack.py . --fail-on-secret --fail-over-budget  # CI gates, exit 1 / 3
-python3 contextpack.py . --compare --focus "fix auth"   # naive vs pack table
+python3 contextpack.py . --compare --focus "fix auth"   # same-candidate dump vs pack
 python3 contextpack.py . --stdout --focus "fix auth" | pbcopy  # pipe it
 python3 contextpack.py . --json                         # machine-readable summary
 python3 contextpack.py . --include 'src/**' --exclude 'src/gen/**'
@@ -131,11 +133,11 @@ reproduces these numbers exactly — a test asserts them.
 ```text
 $ python3 contextpack.py examples/demo-repo --budget 500 --focus 'fix auth token refresh' --compare
 Wrote contextpack.md: 5 files included, 0 skipped, 1 excluded, ~82 content tokens, ~425 whole pack (budget 500), 1 secret masked, 0 blind spots
-## Comparison: naive dump vs ContextPack
+## Comparison: same-candidate dump vs ContextPack
 
-| Metric | Naive dump | ContextPack |
+| Metric | Same-candidate dump | ContextPack |
 |---|---|---|
-| Tokens sent | ~3,067 (all 5 candidate files, no budget) | ~425 whole pack (budget 500, saved 86% vs naive) |
+| Tokens sent | ~3,067 (all 5 candidate files, no budget) | ~425 whole pack (budget 500, saved 86% vs same-candidate dump) |
 | Files represented | 5 of 5 candidate files, plus 1 excluded file included whole | 5 of 5 candidate files (1 outline-only, 0 truncated), 1 file excluded and audited |
 | Candidate coverage (outline = 25% credit) | 100% | 26% |
 | Focus-relevant coverage | 100% (dumps everything) | 100% |
@@ -146,9 +148,9 @@ Wrote contextpack.md: 5 files included, 0 skipped, 1 excluded, ~82 content token
 
 `--compare` prints that table in one command (stderr with `--stdout`,
 inside the JSON with `--json`); every number is derived from the same
-run's stats, so it is reproducible from `--json` alone. Naive tokens
+run's stats, so it is reproducible from `--json` alone. Same-candidate dump tokens
 count candidate files only — credential/excluded files are never read,
-so a real naive dump is larger and its secret exposure is a floor.
+so a real same-candidate dump is larger and its secret exposure is a floor.
 
 In the pack itself, `src/auth.py` ranked first
 (`> Why included: focus hit: auth, token, refresh`) and
@@ -225,4 +227,4 @@ verification were done by a human.
 
 ## Task-success benchmark
 
-`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 88% of naive tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 0% of key symbols for head truncation at the same budget (n=3 scenarios, frozen 2026-12-24; two of the three projects live outside this repo, so a clone re-runs only the ContextPack row). Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.
+`python3 benchmark.py` runs three real projects/tasks with declared ground truth (key files/symbols) at a 4k budget: ContextPack saved 88% of same-candidate dump tokens on average while keeping 100% of key files and 92% of key symbols (counted only inside the key files' own sections), vs 0% of key symbols for head truncation at the same budget (n=3 scenarios, frozen 2026-12-24; two of the three projects live outside this repo, so a clone re-runs only the ContextPack row). Symbol presence is an offline answerability proxy, not a live LLM success rate -- see `BENCHMARK.md`.

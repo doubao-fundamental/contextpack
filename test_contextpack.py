@@ -510,6 +510,16 @@ class TestBoundaries(unittest.TestCase):
             self.assertNotIn("yesterday.md", [p.name for p in inc])
             self.assertTrue(any("previous ContextPack" in e["reason"]
                                 for e in stats["excluded"]))
+            # CRLF (Windows-written) pack is still a previous pack.
+            (root / "yesterday-crlf.md").write_bytes(
+                md.replace("\n", "\r\n").encode())
+            md3, inc, skipped, tokens, report, stats = cp.build_pack(
+                root, budget=5000, do_redact=True, return_report=True)
+            self.assertNotIn("yesterday-crlf.md", [p.name for p in inc])
+            self.assertTrue(any(
+                "previous ContextPack" in e["reason"]
+                and e["path"] == "yesterday-crlf.md"
+                for e in stats["excluded"]))
 
     def test_redaction_report_omits_zero_rows(self):
         with tempfile.TemporaryDirectory() as d:
@@ -855,7 +865,7 @@ class TestCompareWhyCI(unittest.TestCase):
                 cp.main([str(root), "--budget", "400", "--compare",
                          "--focus", "fix auth token refresh",
                          "-o", str(root / "p.md")])
-            self.assertIn("Comparison: naive dump vs ContextPack",
+            self.assertIn("Comparison: same-candidate dump vs ContextPack",
                           out.getvalue())
             self.assertIn("Secret interception", out.getvalue())
             # --stdout: pack stays clean, comparison goes to stderr.
@@ -1177,13 +1187,17 @@ class TestBlindSpots(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             imports = "".join(f"import missing_mod_{i}\n"
-                              for i in range(30))
+                              for i in range(60))
             (root / "main.py").write_text(imports + "print(1)\n")
             (root / "pyproject.toml").write_text("[project]\n")
             md, inc, skipped, tokens, report, stats = cp.build_pack(
                 root, budget=800, do_redact=True, return_report=True,
                 exclude_patterns=["pyproject.toml"])
-            self.assertGreater(stats["blind_spot_count"], 15)
+            self.assertGreater(stats["blind_spot_count"], 50)
+            # --json list is the full list, not truncated at 50;
+            # only the Markdown report is capped (15 lines).
+            self.assertEqual(len(stats["blind_spots"]),
+                             stats["blind_spot_count"])
             self.assertIn("## Blind spots", md)
             self.assertIn("more (full list in --json blind_spots)", md)
             self.assertLessEqual(stats["pack_tokens"], 800)
