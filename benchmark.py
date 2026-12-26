@@ -232,7 +232,8 @@ def format_report(results):
                        for r in done) / len(done)
         lines += [
             "",
-            f"**Summary:** ContextPack saved {avg_saved:.0f}% of naive "
+            f"**Summary ({len(done)} of {len(results)} scenarios ran):** "
+            f"ContextPack saved {avg_saved:.0f}% of naive "
             f"tokens on average while keeping {pack_sym:.0f}% of key "
             f"symbols in front of the model, vs {head_sym:.0f}% for "
             f"head truncation at the same budget. Naive keeps 100% "
@@ -244,11 +245,14 @@ def format_report(results):
             "",
             "## Same-bug duel: whole repo vs grep vs ContextPack",
             "",
-            "Three real bug-fix scenarios, same budget for grep and "
+            f"{len(done)} of {len(results)} real bug-fix scenarios ran here "
+            "(sibling projects outside this repo are skipped in a "
+            "clone; frozen 3-scenario numbers are in BENCHMARK.md), "
+            "same budget for grep and "
             "ContextPack. Grep = focus keywords searched, matching "
             "files pasted whole most-hits-first (the manual workflow). "
             "Whole repo = naive dump, no budget. **Honest limits: "
-            "n=3 scenarios only -- a small sample, not a statistical "
+            f"n={len(done)} scenarios ran -- a small sample, not a statistical "
             "claim; key-symbol presence is an offline answerability "
             "proxy, NOT a measured LLM fix rate (no model was called, "
             "so no repair pass rate is claimed).**",
@@ -268,7 +272,7 @@ def format_report(results):
                 f"({r['contextpack']['key_symbol_pct']:.0f}%) |")
         lines += [
             "",
-            f"**Duel summary (n=3, small sample):** at the same "
+            f"**Duel summary (n={len(done)} ran of {len(results)}, small sample):** at the same "
             f"budget ContextPack kept {pack_sym:.0f}% of key symbols "
             f"vs {grep_sym:.0f}% for grep-pasting whole files and "
             f"{head_sym:.0f}% for head truncation; the whole repo "
